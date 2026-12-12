@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.5';
+const VERSION = '1.1.6';
 const CAREMI_WHATSAPP = '525611586976';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -176,6 +176,7 @@ function mergePendingLocal(oldData, newData){
   };
   newData.sales = keep(oldData.sales, newData.sales, 'uuid');
   newData.creditMovements = keep(oldData.creditMovements, newData.creditMovements, 'uuid');
+  newData.cuts = keep(oldData.cuts, newData.cuts, 'uuid');
   const haveCustomers = new Set((newData.customers||[]).map(c=>norm(c.name)));
   newData.customers = [...(newData.customers||[]),
     ...(oldData.customers||[]).filter(c=>String(c.id).startsWith('local-') && !haveCustomers.has(norm(c.name)))];
@@ -193,12 +194,22 @@ function syncQueue(){
     let allResults = [];
     try {
       const ops = [...queue];
-      const res = await api('sync', {operations:ops});
+      const res = await api('sync', {operations:ops, lite:true});
       allResults = res.results || [];
       const done = new Set(allResults.filter(r=>r.ok).map(r=>r.uuid));
       const errors = allResults.filter(r=>!r.ok);
       queue = queue.filter(op=>!done.has(op.uuid));
       if (res.data) { const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; }
+      else {
+        // Sync ligero: aplicar folios/resultados sobre la UI optimista sin
+        // recargar todo el bootstrap tras cada operación.
+        allResults.filter(r=>r.ok && r.folio).forEach(r=>{
+          const sale=(data?.sales||[]).find(x=>x.uuid===r.uuid);
+          if (sale) sale.folio=r.folio;
+        });
+        if (errors.length) setTimeout(()=>refresh(), 0);
+        else scheduleBackgroundRefresh();
+      }
       lastSyncError = errors.length ? errors[0].error : '';
       if (errors.length) toast(errors[0].error);
       saveAll(); render();
@@ -211,10 +222,15 @@ function syncQueue(){
   })();
   return syncPromise;
 }
-async function refresh(){
+let backgroundRefreshTimer = null;
+function scheduleBackgroundRefresh(){
+  if (backgroundRefreshTimer) return;
+  backgroundRefreshTimer = setTimeout(()=>{ backgroundRefreshTimer=null; refresh(); }, 20000);
+}
+async function refresh(forceLicenseRefresh=false){
   if (!navigator.onLine || !session) return;
   try {
-    const res = await api('bootstrap');
+    const res = await api('bootstrap', {forceLicenseRefresh});
     const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; lastSyncError = '';
     saveAll(); render();
   } catch(e) {
@@ -314,9 +330,9 @@ function prependLicenseBanner(){
 }
 async function recheckLicense(){
   try {
-    if (session) await refresh();
+    if (session) await refresh(true);
     else {
-      const res = await api('operators');
+      const res = await api('operators', {forceLicenseRefresh:true});
       store.set('operators_cache', res.operators);
     }
     if (!licenseBlocked()) pendingAcknowledged = false;
@@ -896,10 +912,15 @@ function showPaymentReceipt(m){
   $('#shareReceipt').onclick = async () => sharePng(await receiptPng(m), 'comprobante-fiado.png');
 }
 
+function savedCutFor(date){
+  return (data?.cuts || []).filter(c=>dateOnly(c.date)===date)
+    .slice().sort((a,b)=>String(a.createdAt||'').localeCompare(String(b.createdAt||''))).pop() || null;
+}
 function renderCut(){
   const notifications = data.notifications || [];
   const date = renderCut.date || today();
   const r = reportFor(date);
+  const savedCut = savedCutFor(date);
   $('#main').innerHTML = `
     <h1>Corte</h1>
     <section class="card">
@@ -916,9 +937,10 @@ function renderCut(){
     </section>
     <section class="card">
       <h2>Contar y cerrar</h2>
-      <label>Efectivo contado en caja</label><input id="countedCash" type="number" min="0" step="0.01" value="0.00">
+      ${savedCut ? `<p><span class="badge green">Corte guardado</span> <span class="muted">${esc(savedCut.operatorName||'')}</span></p>` : ''}
+      <label>Efectivo contado en caja</label><input id="countedCash" type="number" min="0" step="0.01" value="${savedCut ? (savedCut.countedCashCents/100).toFixed(2) : '0.00'}">
       <div id="cutDifference" class="muted" style="margin-top:.6rem"></div>
-      <label>Nota</label><input id="cutNote">
+      <label>Nota</label><input id="cutNote" value="${savedCut ? esc(savedCut.note||'') : ''}">
       <p><button class="btn block" id="saveCut" ${licenseBlocked()?'disabled':''}>Guardar corte</button></p>
     </section>
     ${isAdmin() && (data.alerts||[]).length ? `
@@ -976,7 +998,18 @@ function renderCut(){
   });
   $('#countedCash').oninput = updateDiff; updateDiff();
   $('#saveCut').onclick = () => {
-    queueOperation('cut', {date, countedCashCents:cents($('#countedCash').value), note:$('#cutNote').value.trim()});
+    const countedCashCents = cents($('#countedCash').value);
+    const note = $('#cutNote').value.trim();
+    queueOperation('cut', {date, countedCashCents, note}, op => {
+      data.cuts = [...(data.cuts||[]), {
+        uuid:op.uuid, date, createdAt:op.createdAt, operatorName:operator.name,
+        expectedCashCents:r.received.efectivo, countedCashCents,
+        differenceCents:countedCashCents-r.received.efectivo,
+        cardCents:r.received.tarjeta, transferCents:r.received.transferencia,
+        creditPendingCents:r.creditPendingCents, note
+      }];
+    });
+    renderCut();
     toast('Corte guardado');
   };
 }
