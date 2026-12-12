@@ -1,4 +1,4 @@
-const CACHE = 'tendex-v1.1.2';
+const CACHE = 'tendex-v1.1.3';
 const ASSETS = [
   './',
   './index.html',
@@ -31,6 +31,17 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  const networkFirst = event.request.mode === 'navigate' || /\.(?:html|js|css)$/.test(url.pathname);
+  if (networkFirst) {
+    event.respondWith(
+      fetch(event.request).then(response => {
+        const copy = response.clone();
+        caches.open(CACHE).then(cache => cache.put(event.request, copy));
+        return response;
+      }).catch(() => caches.match(event.request).then(cached => cached || caches.match('./index.html')))
+    );
+    return;
+  }
   event.respondWith(
     caches.match(event.request).then(cached => cached || fetch(event.request).then(response => {
       const copy = response.clone();

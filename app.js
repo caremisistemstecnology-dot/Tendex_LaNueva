@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.2';
+const VERSION = '1.1.3';
 const CAREMI_WHATSAPP = '525611586976';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -75,8 +75,16 @@ function licenseBlocked(){
   const boundary = lic.graceUntil || lic.expiresAt;
   return !boundary || new Date(boundary) < new Date();
 }
+function licenseReason(){
+  const lic = currentLicense();
+  return lic ? String(lic.reason || '') : 'sin-configurar';
+}
 function licenseTitle(){
   const st = licenseStatus();
+  const reason = licenseReason();
+  if (reason === 'sin-configurar' || reason === 'configuracion-incompleta') return 'Falta conectar Caremi';
+  if (reason === 'central-no-responde') return 'No se pudo validar Caremi';
+  if (reason === 'validacion-no-verificada') return 'Validación no verificada';
   if (st === 'pendiente') return 'Registro pendiente';
   if (st === 'suspendida') return 'Servicio suspendido';
   if (st === 'vencida') return 'Renueva tu servicio';
@@ -84,6 +92,11 @@ function licenseTitle(){
 }
 function licenseMessage(){
   const st = licenseStatus();
+  const reason = licenseReason();
+  if (reason === 'sin-configurar') return 'El backend de Tendex todavía no tiene configurada la conexión con el Panel de Licencias Caremi. Alfredo debe completar LICENCIAS_URL, LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET en Propiedades del script.';
+  if (reason === 'configuracion-incompleta') return 'La conexión con Caremi está incompleta en el backend de Tendex. Alfredo debe revisar que existan LICENCIAS_URL, LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET en Propiedades del script.';
+  if (reason === 'central-no-responde') return 'Tendex no pudo consultar el Panel de Licencias Caremi. Revisa la conexión y pulsa Revisar de nuevo; si sigue igual, Alfredo debe verificar LICENCIAS_URL en el backend.';
+  if (reason === 'validacion-no-verificada') return 'La respuesta de Caremi no se pudo verificar para este dispositivo. Alfredo debe revisar que LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET correspondan al panel central.';
   if (st === 'pendiente') return 'Este dispositivo todavía no está registrado en Caremi. Envía este ID para activarlo; no necesitas ingresar ningún código.';
   if (st === 'suspendida') return 'El servicio de Tendex está suspendido. Contacta a Caremi para reactivarlo.';
   if (st === 'vencida') return 'Tu licencia de Tendex venció. Contacta a Caremi para renovar y seguir vendiendo.';
@@ -225,10 +238,16 @@ function render(){
   $('#bottomNav').classList.toggle('hidden', !logged);
   $('#carsusBtn').classList.toggle('hidden', !logged);
   $('#settingsBtn').classList.toggle('hidden', blocked);
+  $('#syncBtn').classList.toggle('hidden', blocked);
+  $('#bottomNav').classList.toggle('restricted', blocked);
   if (logged) $('#operatorName').textContent = operator.name;
   $$('#bottomNav button').forEach(b => {
+    const allowedView = !blocked || ['tickets','fiado'].includes(b.dataset.view);
     b.classList.toggle('active', b.dataset.view === view);
-    b.classList.toggle('hidden', blocked && !['tickets','fiado'].includes(b.dataset.view));
+    b.classList.toggle('hidden', !allowedView);
+    b.hidden = !allowedView;
+    b.setAttribute('aria-hidden', String(!allowedView));
+    if (!allowedView) b.tabIndex = -1; else b.removeAttribute('tabindex');
   });
   setStatus();
   if (!connection.url || !connection.token) return renderConnection();
@@ -245,6 +264,7 @@ function prependLicenseBanner(){
       <h2>${licenseTitle()}</h2>
       <p>${licenseMessage()}</p>
       <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
+      <p class="muted">Estado devuelto: ${esc(licenseStatus() || 'sin licencia')} · ${esc(licenseReason() || 'sin diagnóstico')}</p>
       <div class="row">
         <a class="btn" href="https://wa.me/${CAREMI_WHATSAPP}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener">Contactar a Caremi</a>
         <button class="btn secondary" id="recheckLicenseBanner">Revisar de nuevo</button>
@@ -285,6 +305,7 @@ function renderPendingRegistration(logged){
       <h1>${licenseTitle()}</h1>
       <p>${licenseMessage()}</p>
       <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
+      <p class="muted">Estado devuelto: ${esc(licenseStatus() || 'sin licencia')} · ${esc(licenseReason() || 'sin diagnóstico')}</p>
       <label>ID de dispositivo</label>
       <div class="device-id">${esc(device.deviceId)}</div>
       <p><button class="btn secondary block" id="copyDeviceId">Copiar ID</button></p>
@@ -294,7 +315,7 @@ function renderPendingRegistration(logged){
       <div class="footer-credit">Caremi Sistems Technology</div>
     </section>`;
   $('#copyDeviceId').onclick = () => copyText(device.deviceId);
-  $('#pendingConsult').onclick = () => { pendingAcknowledged = true; render(); };
+  $('#pendingConsult').onclick = () => { pendingAcknowledged = true; view = 'tickets'; render(); };
   $('#recheckLicense').onclick = recheckLicense;
 }
 function renderConnection(){
@@ -1249,7 +1270,7 @@ async function init(){
   render();
   setTimeout(()=>$('#splash').classList.add('hidden'), 1400);
   if ('serviceWorker' in navigator) {
-    try { await navigator.serviceWorker.register('sw.js'); } catch {}
+    try { const reg = await navigator.serviceWorker.register('sw.js'); if (reg.update) reg.update(); } catch {}
   }
   if (session && navigator.onLine) {
     await syncQueue();
