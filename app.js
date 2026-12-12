@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const CAREMI_WHATSAPP = '525611586976';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -203,6 +203,7 @@ function reportFor(date){
 }
 
 function render(){
+  $('#app').classList.remove('hidden');
   const logged = !!(operator && data);
   $('#topbar').classList.toggle('hidden', !logged);
   $('#bottomNav').classList.toggle('hidden', !logged);
