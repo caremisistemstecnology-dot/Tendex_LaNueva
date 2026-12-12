@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.3';
+const VERSION = '1.1.5';
 const CAREMI_WHATSAPP = '525611586976';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -10,6 +10,17 @@ const pesos = c => (Number(c || 0) / 100).toFixed(2);
 const today = () => new Date().toLocaleDateString('en-CA', {timeZone:'America/Mexico_City'});
 const uid = () => crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2);
 const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+// Sheets pudo guardar el código como número sin cero inicial y la fecha
+// como Date; se compara normalizado para reconocer el mismo producto/día.
+const codeKey = code => { const str=String(code ?? '').trim(); return /^\d+$/.test(str) ? (str.replace(/^0+/,'') || '0') : str; };
+const dateOnly = v => {
+  if (!v) return '';
+  const str=String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0,10);
+  const d=new Date(str);
+  return isNaN(d) ? str : d.toLocaleDateString('en-CA',{timeZone:'America/Mexico_City'});
+};
+const ticketTitle = sale => sale.folio ? 'Ticket #' + String(sale.folio).padStart(4,'0') : 'Ticket · por sincronizar';
 
 const store = {
   get(k, fallback=null){ try { const v = localStorage.getItem('tendex_' + k); return v == null ? fallback : JSON.parse(v); } catch { return fallback; } },
@@ -35,6 +46,7 @@ let paymentMethod = 'efectivo';
 let selectedOperator = null;
 let entryDraft = null;
 let syncing = false;
+let syncPromise = null;
 let lastSyncError = '';
 
 function saveAll(){
@@ -122,6 +134,9 @@ function setStatus(){
   const notice = licenseNotice();
   if (notice) parts.push(notice);
   if (lastSyncError) parts.push(lastSyncError);
+  const alertCount = isAdmin() ? (data?.alerts||[]).length : (data?.notifications||[]).length;
+  const settingsBtn = $('#settingsBtn');
+  if (settingsBtn) settingsBtn.dataset.badge = alertCount ? String(alertCount) : '';
   bar.textContent = parts.join(' · ');
   bar.className = parts.length ? (lastSyncError ? 'error' : (notice ? 'warn' : '')) : 'hidden';
   bar.id = 'statusBar';
@@ -152,30 +167,55 @@ function queueOperation(type, payload, optimistic, options={}){
   syncQueue();
   return op;
 }
-async function syncQueue(){
-  if (syncing || !queue.length || !navigator.onLine || !session) return;
+function mergePendingLocal(oldData, newData){
+  if (!oldData || !newData || !queue.length) return newData;
+  const pending = new Set(queue.map(op=>op.uuid));
+  const keep = (oldList, newList, key) => {
+    const have = new Set((newList||[]).map(x=>String(x[key])));
+    return [...(newList||[]), ...(oldList||[]).filter(x=>pending.has(String(x[key]).replace(/-cargo$/,'')) && !have.has(String(x[key])))];
+  };
+  newData.sales = keep(oldData.sales, newData.sales, 'uuid');
+  newData.creditMovements = keep(oldData.creditMovements, newData.creditMovements, 'uuid');
+  const haveCustomers = new Set((newData.customers||[]).map(c=>norm(c.name)));
+  newData.customers = [...(newData.customers||[]),
+    ...(oldData.customers||[]).filter(c=>String(c.id).startsWith('local-') && !haveCustomers.has(norm(c.name)))];
+  const haveProducts = new Set((newData.products||[]).map(p=>codeKey(p.code)));
+  newData.products = [...(newData.products||[]),
+    ...(oldData.products||[]).filter(p=>!haveProducts.has(codeKey(p.code)) &&
+      queue.some(op=>op.type==='entry' && codeKey(op.payload.code)===codeKey(p.code)))];
+  return newData;
+}
+function syncQueue(){
+  if (syncPromise) return syncPromise;
+  if (!queue.length || !navigator.onLine || !session) return Promise.resolve([]);
   syncing = true;
-  try {
-    const ops = [...queue];
-    const res = await api('sync', {operations:ops});
-    const done = new Set((res.results || []).map(r => r.uuid));
-    const errors = (res.results || []).filter(r => !r.ok);
-    queue = queue.filter(op => !done.has(op.uuid));
-    if (res.data) { data = res.data; operator = data.operator; }
-    lastSyncError = errors.length ? errors[0].error : '';
-    if (errors.length) toast(errors[0].error);
-    saveAll(); render();
-  } catch (e) {
-    lastSyncError = 'No se pudo sincronizar';
-  } finally {
-    syncing = false; setStatus();
-  }
+  syncPromise = (async () => {
+    let allResults = [];
+    try {
+      const ops = [...queue];
+      const res = await api('sync', {operations:ops});
+      allResults = res.results || [];
+      const done = new Set(allResults.filter(r=>r.ok).map(r=>r.uuid));
+      const errors = allResults.filter(r=>!r.ok);
+      queue = queue.filter(op=>!done.has(op.uuid));
+      if (res.data) { const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; }
+      lastSyncError = errors.length ? errors[0].error : '';
+      if (errors.length) toast(errors[0].error);
+      saveAll(); render();
+    } catch (e) {
+      lastSyncError = 'No se pudo sincronizar';
+    } finally {
+      syncing = false; syncPromise = null; setStatus();
+    }
+    return allResults;
+  })();
+  return syncPromise;
 }
 async function refresh(){
   if (!navigator.onLine || !session) return;
   try {
     const res = await api('bootstrap');
-    data = res.data; operator = data.operator; lastSyncError = '';
+    const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; lastSyncError = '';
     saveAll(); render();
   } catch(e) {
     if (/Sesión/.test(e.message)) logout(false);
@@ -188,7 +228,7 @@ function logout(clearConnection=false){
   if (clearConnection) connection = {url:'', token:''};
   saveAll(); render();
 }
-function productByCode(code){ return (data?.products || []).find(p => String(p.code) === String(code)); }
+function productByCode(code){ return (data?.products || []).find(p => codeKey(p.code) === codeKey(code)); }
 function customerById(id){ return (data?.customers || []).find(c => String(c.id) === String(id)); }
 function activePayments(){
   const p = data?.config?.payments || {efectivo:true,tarjeta:true,transferencia:true,fiado:true};
@@ -200,7 +240,7 @@ function dateLabel(iso){
   return d.toLocaleDateString('es-MX', {weekday:'short', day:'numeric', month:'short', year:'numeric'});
 }
 function reportFor(date){
-  const sales = (data?.sales || []).filter(s => s.date === date && s.status !== 'cancelada');
+  const sales = (data?.sales || []).filter(s => dateOnly(s.date) === date && s.status !== 'cancelada');
   const direct = {efectivo:0,tarjeta:0,transferencia:0,fiado:0};
   const byOperator = {};
   sales.forEach(s => {
@@ -209,7 +249,7 @@ function reportFor(date){
   });
   const creditPayments = {efectivo:0,tarjeta:0,transferencia:0};
   (data?.creditMovements || []).forEach(m => {
-    if (m.date === date && ['abono','liquidacion'].includes(m.type) && creditPayments[m.paymentMethod] != null) {
+    if (dateOnly(m.date) === date && ['abono','liquidacion'].includes(m.type) && creditPayments[m.paymentMethod] != null) {
       creditPayments[m.paymentMethod] += m.amountCents;
     }
   });
@@ -220,7 +260,7 @@ function reportFor(date){
   };
   return {
     date, totalSoldCents:sales.reduce((a,s)=>a+s.totalCents,0), salesCount:sales.length,
-    cancelledCount:(data?.sales || []).filter(s=>s.date===date && s.status==='cancelada').length,
+    cancelledCount:(data?.sales || []).filter(s=>dateOnly(s.date)===date && s.status==='cancelada').length,
     direct, creditPayments, received,
     receivedTotalCents:received.efectivo + received.tarjeta + received.transferencia,
     creditNewCents:direct.fiado,
@@ -502,6 +542,8 @@ async function checkout(){
   if (navigator.onLine) {
     await syncQueue();
     localSale = (data.sales || []).find(s => s.uuid === op.uuid) || localSale;
+    const resultSale = (data.sales || []).find(s => s.uuid === op.uuid);
+    if (resultSale && resultSale.folio) localSale = resultSale;
   }
   renderSale();
   showTicket(localSale);
@@ -646,7 +688,7 @@ function renderEntry(){
     </section>`;
   $('#enRefrigerated').onchange = e => $('#expiryWrap').classList.toggle('hidden', !e.target.checked);
   $('#enCancel').onclick = () => { entryDraft = null; renderEntry(); };
-  $('#enSave').onclick = () => {
+  $('#enSave').onclick = async () => {
     const payload = {
       date:today(), code:p.code, name:$('#enName').value.trim(), units:Number($('#enUnits').value),
       supplier:$('#enSupplier').value.trim(),
@@ -665,6 +707,8 @@ function renderEntry(){
         data.products.push(product);
       }
       product.name = payload.name;
+      product.code = payload.code;
+      product.supplier = payload.supplier;
       product.stock = roundQty(product.stock + payload.units);
       if (isAdmin() && payload.salePriceCents != null) product.salePriceCents = payload.salePriceCents;
       if (payload.purchasePriceCents != null) product.purchasePriceCents = payload.purchasePriceCents;
@@ -672,14 +716,19 @@ function renderEntry(){
       product.quick = payload.quick; product.refrigerated = payload.refrigerated;
       if (payload.expiry) product.expiry = payload.expiry;
     });
+    const priceChanged = !!existing && (
+      (payload.purchasePriceCents != null && payload.purchasePriceCents !== existing.purchasePriceCents) ||
+      (payload.salePriceCents != null && payload.salePriceCents !== existing.salePriceCents));
     entryDraft = null;
-    toast(payload.purchasePriceCents == null ? 'Entrada guardada · compra pendiente' : 'Entrada guardada');
+    if (navigator.onLine) await syncQueue();
+    toast(priceChanged && !isAdmin() ? 'Entrada guardada · aviso de precio enviado a Alejandra'
+      : payload.purchasePriceCents == null ? 'Entrada guardada · compra pendiente' : 'Entrada guardada');
     renderEntry();
   };
 }
 function draftFromCode(code){
   const p = productByCode(code);
-  return p ? {...p, units:'', supplier:''} : {
+  return p ? {...p, code:String(code), units:'', supplier:p.supplier || ''} : {
     code, name:'', units:'', supplier:'', salePriceCents:null, purchasePriceCents:null,
     bulk:false, quick:false, refrigerated:false, expiry:''
   };
@@ -719,7 +768,7 @@ function abonoModal(c){
     </div>
     <p><button class="btn block" id="abonoSave">Registrar pago</button></p>`);
   $$('[data-abono-pay]').forEach(b=>b.onclick=()=>{ method=b.dataset.abonoPay; $$('[data-abono-pay]').forEach(x=>x.classList.toggle('active',x===b)); });
-  $('#abonoSave').onclick = () => {
+  $('#abonoSave').onclick = async () => {
     const amount = cents($('#abonoAmount').value);
     if (!(amount > 0) || amount > c.balanceCents) return toast('Monto no válido');
     let receipt = null;
@@ -736,6 +785,7 @@ function abonoModal(c){
       data.creditMovements.push(receipt);
     });
     if (!op) return;
+    if (navigator.onLine) await syncQueue();
     closeModal(); renderCredit(); showPaymentReceipt(receipt);
   };
 }
@@ -752,7 +802,7 @@ function creditHistory(c){
 
 function renderTickets(){
   const cutoff = new Date(today()+'T12:00:00'); cutoff.setDate(cutoff.getDate()-6);
-  const recent = (data.sales||[]).filter(s=>new Date(s.date+'T12:00:00')>=cutoff).slice().reverse();
+  const recent = (data.sales||[]).filter(s=>new Date(dateOnly(s.date)+'T12:00:00')>=cutoff).slice().sort((a,b)=>(b.folio||0)-(a.folio||0) || String(b.createdAt).localeCompare(String(a.createdAt)));
   $('#main').innerHTML = `
     <h1>Tickets</h1>
     <section class="card">
@@ -766,7 +816,7 @@ function renderTickets(){
     <section class="card"><h2>Recientes</h2><div id="ticketList" class="list"></div></section>`;
   const draw = list => {
     $('#ticketList').innerHTML = list.length ? list.map(s=>`
-      <div class="item"><div><strong>Ticket ${s.folio ? '#'+String(s.folio).padStart(4,'0') : 'pendiente'}</strong>
+      <div class="item"><div><strong>${ticketTitle(s)}</strong>
       ${s.status==='cancelada'?'<span class="badge red">Cancelada</span>':''}
       <div class="muted">${dateLabel(s.date)} · ${esc(s.operatorName)}${s.customer?' · '+esc(s.customer):''} · ${paymentLabel(s.paymentMethod)}</div></div>
       <div class="row" style="flex:0 0 auto"><strong>${money(s.totalCents)}</strong>
@@ -786,8 +836,8 @@ function renderTickets(){
       draw(window._ticketResults);
     } catch(e) {
       const list = (data.sales||[]).filter(s =>
-        (!filters.month || s.date.slice(0,7)===filters.month) &&
-        (!filters.date || s.date===filters.date) &&
+        (!filters.month || dateOnly(s.date).slice(0,7)===filters.month) &&
+        (!filters.date || dateOnly(s.date)===filters.date) &&
         (!filters.customer || norm(s.customer).includes(norm(filters.customer)))
       ).slice().reverse();
       window._ticketResults = list; draw(list);
@@ -798,7 +848,7 @@ function showTicket(sale){
   openModal('Ticket', `
     <div class="ticket">
       <img src="assets/logo-tienda.jpg" alt="Miscelánea La Nueva">
-      <h2 style="text-align:center">Ticket ${sale.folio ? '#'+String(sale.folio).padStart(4,'0') : 'pendiente'}</h2>
+      <h2 style="text-align:center">${ticketTitle(sale)}</h2>
       <p style="text-align:center">${dateLabel(sale.date)}<br>Atendió ${esc(sale.operatorName)}${sale.customer?' · Cliente: '+esc(sale.customer):''}</p>
       <hr>
       ${(sale.items||[]).map(i=>`<div class="row"><span>${esc(i.name)} × ${i.quantity}</span><strong>${money(i.amountCents)}</strong></div>`).join('')}
@@ -871,6 +921,13 @@ function renderCut(){
       <label>Nota</label><input id="cutNote">
       <p><button class="btn block" id="saveCut" ${licenseBlocked()?'disabled':''}>Guardar corte</button></p>
     </section>
+    ${isAdmin() && (data.alerts||[]).length ? `
+    <section class="card">
+      <h2>Alertas de precio</h2>
+      <div class="list">
+        ${(data.alerts||[]).map(a=>`<button class="item item-button" data-alert="${esc(a.id)}"><span><strong>${esc(a.message)}</strong><span class="muted block">${dateLabel(a.date)} · ${esc(a.operatorName)}</span></span><span>›</span></button>`).join('')}
+      </div>
+    </section>` : ''}
     ${!isAdmin() && notifications.length ? `
     <section class="card">
       <h2>Actualizaciones de precio</h2>
@@ -909,6 +966,10 @@ function renderCut(){
     $('#cutDifference').innerHTML = diff === 0 ? '<span class="badge green">Caja cuadrada</span>'
       : `<span class="badge ${diff>0?'amber':'red'}">${diff>0?'Sobran':'Faltan'} ${money(Math.abs(diff))}</span>`;
   };
+  $$('[data-alert]').forEach(b=>b.onclick=()=>{
+    const a=(data.alerts||[]).find(x=>x.id===b.dataset.alert);
+    if (a) openPriceAlert(a);
+  });
   $$('[data-notification]').forEach(b=>b.onclick=()=>{
     const n = notifications.find(x=>x.id===b.dataset.notification);
     if (n) showPriceNotification(n);
@@ -1168,7 +1229,7 @@ async function ticketPng(sale){
   return makePng(ctx=>{
     let y = 310;
     ctx.textAlign='center'; ctx.font='bold 44px Arial';
-    ctx.fillText('Ticket ' + (sale.folio ? '#'+String(sale.folio).padStart(4,'0') : 'pendiente'),450,y); y+=48;
+    ctx.fillText(ticketTitle(sale),450,y); y+=48;
     ctx.font='30px Arial'; ctx.fillStyle='#555';
     ctx.fillText(dateLabel(sale.date),450,y); y+=40;
     ctx.fillText('Atendió ' + sale.operatorName + (sale.customer ? ' · Cliente: '+sale.customer : ''),450,y); y+=35;

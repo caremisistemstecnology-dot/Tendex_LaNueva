@@ -1,4 +1,4 @@
-const CACHE = 'tendex-v1.1.3';
+const CACHE = 'tendex-v1.1.5';
 const ASSETS = [
   './',
   './index.html',
