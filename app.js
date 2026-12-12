@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
 const CAREMI_WHATSAPP = '525611586976';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -45,10 +45,10 @@ function saveAll(){
 }
 function rememberLicense(lic){
   if (!lic) return;
-  const wasPending = authorization && authorization.status === 'pendiente';
+  const wasBlocked = licenseBlocked();
   authorization = lic;
   if (data) data.license = lic;
-  if (lic.status === 'pendiente' && !wasPending) pendingAcknowledged = false;
+  if (licenseBlocked() && !wasBlocked) pendingAcknowledged = false;
   store.set('license', authorization);
 }
 function toast(msg){
@@ -65,12 +65,29 @@ function licenseStatus(){
 }
 function licenseBlocked(){
   const lic = currentLicense();
-  if (!lic) return false;
+  if (!lic) return true;
+  if (typeof lic.allowed === 'boolean') {
+    if (!lic.allowed) return true;
+    const boundary = lic.graceUntil || lic.expiresAt;
+    return !boundary || new Date(boundary) < new Date();
+  }
+  if (!['activa','prueba'].includes(lic.status)) return true;
   const boundary = lic.graceUntil || lic.expiresAt;
-  if (lic.status === 'pendiente' || lic.status === 'suspendida') return true;
-  if (boundary && new Date(boundary) < new Date()) return true;
-  if (typeof lic.allowed === 'boolean') return !lic.allowed;
-  return lic.status === 'vencida';
+  return !boundary || new Date(boundary) < new Date();
+}
+function licenseTitle(){
+  const st = licenseStatus();
+  if (st === 'pendiente') return 'Registro pendiente';
+  if (st === 'suspendida') return 'Servicio suspendido';
+  if (st === 'vencida') return 'Renueva tu servicio';
+  return 'Licencia no activa';
+}
+function licenseMessage(){
+  const st = licenseStatus();
+  if (st === 'pendiente') return 'Este dispositivo todavía no está registrado en Caremi. Envía este ID para activarlo; no necesitas ingresar ningún código.';
+  if (st === 'suspendida') return 'El servicio de Tendex está suspendido. Contacta a Caremi para reactivarlo.';
+  if (st === 'vencida') return 'Tu licencia de Tendex venció. Contacta a Caremi para renovar y seguir vendiendo.';
+  return 'Tendex no tiene una licencia activa en este dispositivo. Contacta a Caremi para activarla o renovarla.';
 }
 function licenseExpiringSoon(){
   const lic = currentLicense();
@@ -78,9 +95,7 @@ function licenseExpiringSoon(){
   return new Date(lic.expiresAt) - new Date() <= 3 * 24 * 60 * 60 * 1000;
 }
 function licenseNotice(){
-  if (licenseStatus() === 'pendiente') return 'Registro pendiente · consulta disponible';
-  if (licenseStatus() === 'suspendida') return 'Servicio suspendido · consulta disponible';
-  if (licenseBlocked()) return 'Servicio vencido · consulta disponible';
+  if (licenseBlocked()) return licenseTitle() + ' · solo Tickets y Clientes';
   if (licenseExpiringSoon()) return 'El servicio vence pronto · contacta a Caremi';
   return '';
 }
@@ -114,9 +129,8 @@ async function api(action, payload={}){
   return json;
 }
 function queueOperation(type, payload, optimistic, options={}){
-  if (licenseBlocked() && MOVEMENT_TYPES.includes(type) && !options.allowExpired) {
-    toast(licenseStatus() === 'pendiente' ? 'Registro pendiente'
-      : licenseStatus() === 'suspendida' ? 'Servicio suspendido' : 'Servicio vencido');
+  if (licenseBlocked()) {
+    toast(licenseTitle() + ' · contacta a Caremi');
     return null;
   }
   const op = {uuid:uid(), type, payload, createdAt:new Date().toISOString(), operatorId:operator.id};
@@ -205,17 +219,50 @@ function reportFor(date){
 function render(){
   $('#app').classList.remove('hidden');
   const logged = !!(operator && data);
+  const blocked = licenseBlocked();
+  if (blocked && !['tickets','fiado'].includes(view)) view = 'tickets';
   $('#topbar').classList.toggle('hidden', !logged);
   $('#bottomNav').classList.toggle('hidden', !logged);
   $('#carsusBtn').classList.toggle('hidden', !logged);
+  $('#settingsBtn').classList.toggle('hidden', blocked);
   if (logged) $('#operatorName').textContent = operator.name;
-  $$('#bottomNav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  $$('#bottomNav button').forEach(b => {
+    b.classList.toggle('active', b.dataset.view === view);
+    b.classList.toggle('hidden', blocked && !['tickets','fiado'].includes(b.dataset.view));
+  });
   setStatus();
   if (!connection.url || !connection.token) return renderConnection();
-  if (licenseStatus() === 'pendiente' && !pendingAcknowledged) return renderPendingRegistration(logged);
+  if (blocked && !pendingAcknowledged) return renderPendingRegistration(logged);
   if (!logged) return renderLogin();
   ({vender:renderSale, productos:renderProducts, entradas:renderEntry, fiado:renderCredit,
     tickets:renderTickets, corte:renderCut, ajustes:renderSettings}[view] || renderSale)();
+  if (blocked) prependLicenseBanner();
+}
+function prependLicenseBanner(){
+  const waText = 'Hola Caremi, necesito activar o renovar Tendex de Miscelánea La Nueva. ID de dispositivo: ' + device.deviceId;
+  $('#main').insertAdjacentHTML('afterbegin', `
+    <section class="card license-banner" role="alert">
+      <h2>${licenseTitle()}</h2>
+      <p>${licenseMessage()}</p>
+      <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
+      <div class="row">
+        <a class="btn" href="https://wa.me/${CAREMI_WHATSAPP}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener">Contactar a Caremi</a>
+        <button class="btn secondary" id="recheckLicenseBanner">Revisar de nuevo</button>
+      </div>
+    </section>`);
+  $('#recheckLicenseBanner').onclick = recheckLicense;
+}
+async function recheckLicense(){
+  try {
+    if (session) await refresh();
+    else {
+      const res = await api('operators');
+      store.set('operators_cache', res.operators);
+    }
+    if (!licenseBlocked()) pendingAcknowledged = false;
+    render();
+    if (licenseBlocked()) toast(licenseTitle());
+  } catch(e) { toast(e.message); }
 }
 async function copyText(text){
   try { await navigator.clipboard.writeText(text); toast('ID copiado'); }
@@ -230,13 +277,14 @@ function renderPendingRegistration(logged){
   $('#topbar').classList.add('hidden');
   $('#bottomNav').classList.add('hidden');
   $('#carsusBtn').classList.add('hidden');
-  const waText = 'Hola Caremi, mi Tendex de Miscelánea La Nueva está en registro pendiente. '
+  const waText = 'Hola Caremi, necesito activar o renovar Tendex de Miscelánea La Nueva. '
     + 'ID de dispositivo: ' + device.deviceId;
   $('#main').innerHTML = `
     <section class="login-wrap card">
       <img class="login-logo" src="assets/tendex-logo.jpg" alt="Tendex — Tu tienda en orden">
-      <h1>Registro pendiente</h1>
-      <p>Este dispositivo todavía no está registrado en Caremi. Envía este ID para activarlo; no necesitas ingresar ningún código.</p>
+      <h1>${licenseTitle()}</h1>
+      <p>${licenseMessage()}</p>
+      <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
       <label>ID de dispositivo</label>
       <div class="device-id">${esc(device.deviceId)}</div>
       <p><button class="btn secondary block" id="copyDeviceId">Copiar ID</button></p>
@@ -247,18 +295,7 @@ function renderPendingRegistration(logged){
     </section>`;
   $('#copyDeviceId').onclick = () => copyText(device.deviceId);
   $('#pendingConsult').onclick = () => { pendingAcknowledged = true; render(); };
-  $('#recheckLicense').onclick = async () => {
-    try {
-      if (session) await refresh();
-      else {
-        const res = await api('operators');
-        store.set('operators_cache', res.operators);
-      }
-      if (licenseStatus() !== 'pendiente') pendingAcknowledged = false;
-      render();
-      if (licenseStatus() === 'pendiente') toast('Sigue en registro pendiente');
-    } catch(e) { toast(e.message); }
-  };
+  $('#recheckLicense').onclick = recheckLicense;
 }
 function renderConnection(){
   $('#main').innerHTML = `
@@ -305,9 +342,9 @@ function renderLogin(){
     try {
       const res = await api('login', {operatorId:selectedOperator, pin:$('#pin').value});
       session = res.session; operator = res.operator; data = res.data;
-      if (licenseStatus() === 'pendiente') pendingAcknowledged = false;
+      if (licenseBlocked()) pendingAcknowledged = false;
       store.set('operators_cache', data.operators);
-      saveAll(); view = 'vender'; render(); syncQueue();
+      saveAll(); view = licenseBlocked() ? 'tickets' : 'vender'; render(); syncQueue();
     } catch(e) {
       if (!navigator.onLine && data && operator && operator.id === selectedOperator) render();
       else toast(e.message);
@@ -631,7 +668,7 @@ function renderCredit(){
   const pending = (data.customers||[]).filter(c=>c.balanceCents>0).sort((a,b)=>b.balanceCents-a.balanceCents);
   const settled = (data.customers||[]).filter(c=>c.balanceCents<=0);
   $('#main').innerHTML = `
-    <h1>Fiado</h1>
+    <h1>Clientes</h1>
     <section class="card">
       <div class="muted">Por recibir</div>
       <div class="big-money">${money(pending.reduce((a,c)=>a+c.balanceCents,0))}</div>
@@ -641,7 +678,7 @@ function renderCredit(){
         <div class="item"><div><strong>${esc(c.name)}</strong><div class="muted">${money(c.balanceCents)}</div></div>
         <div class="row" style="flex:0 0 auto">
           <button class="btn secondary" data-history="${esc(c.id)}">Movimientos</button>
-          <button class="btn" data-abono="${esc(c.id)}" ${licenseBlocked()?'disabled':''}>Abonar</button>
+          ${licenseBlocked() ? '' : `<button class="btn" data-abono="${esc(c.id)}">Abonar</button>`}
         </div></div>`).join('') : '<p class="muted">Sin saldos pendientes.</p>'}
     </div></section>
     ${settled.length ? `<section class="card"><h2>Al corriente</h2><div class="list">
@@ -1040,6 +1077,7 @@ function closeModal(){
 }
 
 async function scanBarcode(onCode){
+  if (licenseBlocked()) { toast(licenseTitle() + ' · contacta a Caremi'); return; }
   openModal('Escanear', `
     <video id="scannerVideo" class="scanner" autoplay playsinline muted></video>
     <label>Código</label>
@@ -1178,6 +1216,7 @@ function openCarsus(){
   const topics = ['Vender','Productos','Entradas','Fiado','Tickets','Corte','Operadores','Otro problema'];
   let topic = view === 'vender' ? 'Vender' : topics.includes(view[0].toUpperCase()+view.slice(1)) ? view[0].toUpperCase()+view.slice(1) : 'Otro problema';
   openModal('Carsus · Ayuda', `
+    <img class="carsus-modal-img" src="assets/carsus.webp" alt="Carsus, la hormiga de ayuda">
     <div class="help-topics">
       ${topics.map(t=>`<button data-topic="${t}" class="${t===topic?'active':''}">${t}</button>`).join('')}
     </div>
@@ -1197,8 +1236,8 @@ function openCarsus(){
 }
 
 function bindChrome(){
-  $$('#bottomNav button').forEach(b=>b.onclick=()=>{ view=b.dataset.view; render(); });
-  $('#settingsBtn').onclick=()=>{ view='ajustes'; render(); };
+  $$('#bottomNav button').forEach(b=>b.onclick=()=>{ if (licenseBlocked() && !['tickets','fiado'].includes(b.dataset.view)) { toast(licenseTitle()); return; } view=b.dataset.view; render(); });
+  $('#settingsBtn').onclick=()=>{ if (licenseBlocked()) { toast(licenseTitle()); return; } view='ajustes'; render(); };
   $('#logoutBtn').onclick=()=>logout(false);
   $('#syncBtn').onclick=async()=>{ await syncQueue(); await refresh(); };
   $('#carsusBtn').onclick=openCarsus;

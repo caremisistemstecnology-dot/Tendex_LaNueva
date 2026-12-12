@@ -1,4 +1,4 @@
-const CACHE = 'tendex-v1.1.1';
+const CACHE = 'tendex-v1.1.2';
 const ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   './assets/logo-tienda.jpg',
   './assets/logo-tienda-blanco.png',
   './assets/caremi-logo.jpg',
+  './assets/carsus.webp',
   './assets/icon-192.png',
   './assets/icon-512.png'
 ];
