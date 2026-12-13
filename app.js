@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.1.7';
+const VERSION = '1.1.11';
 const CAREMI_WHATSAPP = '525647923693';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
@@ -45,6 +45,7 @@ let cart = [];
 let paymentMethod = 'efectivo';
 let selectedOperator = null;
 let entryDraft = null;
+let showBulk = false;
 let syncing = false;
 let syncPromise = null;
 let lastSyncError = '';
@@ -440,6 +441,10 @@ function renderSale(){
         <input id="saleSearch" placeholder="Código o nombre" autocomplete="off">
         <button class="btn" id="scanSale">Escanear</button>
       </div>
+      <button class="btn block" id="bulkBtn" style="margin-top:.8rem">A granel</button>
+      <div id="bulkPanel" class="${showBulk?'':'hidden'}" style="margin-top:.8rem">
+        ${(data.products||[]).filter(p=>p.bulk).length ? `<div class="quick-grid">${(data.products||[]).filter(p=>p.bulk).map(p=>`<button class="quick" data-add="${esc(p.code)}"><strong>${esc(p.name)}</strong>${money(p.salePriceCents)} / kg · ${p.stock} kg</button>`).join('')}</div>` : '<p class="muted">Todavía no hay productos a granel. Da entrada con “Producto sin código / a granel”.</p>'}
+      </div>
       <div id="saleResults" class="list" style="margin-top:.8rem"></div>
       ${quick.length ? `<h3 style="margin-top:1rem">Botones rápidos</h3><div class="quick-grid">
         ${quick.map(p=>`<button class="quick" data-add="${esc(p.code)}"><strong>${esc(p.name)}</strong>${money(p.salePriceCents)} · ${p.stock} ${esc(p.unit)}</button>`).join('')}
@@ -451,7 +456,7 @@ function renderSale(){
         <div class="cart-line">
           <div><strong>${esc(i.name)}</strong><div class="muted">${money(i.priceCents)} ${i.bulk?'/ kg':''}</div></div>
           <div class="qty">
-            <button data-dec="${idx}">−</button><strong>${i.quantity}</strong><button data-inc="${idx}">+</button>
+            <button data-dec="${idx}">−</button><button class="qty-edit" data-editqty="${idx}"><strong>${i.bulk ? Math.round(i.quantity*1000)+' g' : i.quantity}</strong></button><button data-inc="${idx}">+</button>
           </div>
           <strong>${money(Math.round(i.priceCents*i.quantity))}</strong>
         </div>`).join('') : '<p class="muted">Sin productos.</p>'}
@@ -473,7 +478,7 @@ function renderSale(){
     const q = norm(search.value);
     const results = q ? data.products.filter(p => norm(p.code).includes(q) || norm(p.name).includes(q)).slice(0,20) : [];
     $('#saleResults').innerHTML = results.map(p=>`
-      <div class="item"><div><strong>${esc(p.name)}</strong><div class="muted">${esc(p.code)} · ${p.stock} ${esc(p.unit)}</div></div>
+      <div class="item"><div><strong>${esc(p.name)}</strong><div class="muted">${String(p.code).startsWith('SIN-') ? 'Sin código' : esc(p.code)} · ${p.stock} ${esc(p.unit)}</div></div>
       <button class="btn secondary" data-add="${esc(p.code)}">${money(p.salePriceCents)}</button></div>`).join('');
     bindAddButtons();
   };
@@ -482,6 +487,7 @@ function renderSale(){
     const p = productByCode(search.value.trim());
     if (p) { addToCart(p); search.value=''; }
   };
+  $('#bulkBtn').onclick = () => { showBulk = !showBulk; renderSale(); };
   $('#scanSale').onclick = () => scanBarcode(code => {
     const p = productByCode(code);
     if (p) addToCart(p); else toast('Producto no encontrado: ' + code);
@@ -493,6 +499,25 @@ function renderSale(){
     cart[i].quantity = roundQty(cart[i].quantity - (cart[i].bulk ? .1 : 1));
     if (cart[i].quantity <= 0) cart.splice(i,1);
     renderSale();
+  });
+  $$('[data-editqty]').forEach(b => b.onclick = () => {
+    const i = +b.dataset.editqty; const item = cart[i]; if (!item) return;
+    if (!item.bulk) return;
+    openModal('Ajustar peso', `
+      <p><strong>${esc(item.name)}</strong> · ${money(item.priceCents)} / kg</p>
+      <div class="quick-grid">
+        <button class="quick" data-egrams="100">100 g</button>
+        <button class="quick" data-egrams="250">250 g</button>
+        <button class="quick" data-egrams="500">500 g</button>
+        <button class="quick" data-egrams="1000">1 kg</button>
+      </div>
+      <label>Gramos exactos</label><input id="editGrams" type="number" min="1" step="1" value="${Math.round(item.quantity*1000)}">
+      <p class="muted" id="editTotal"></p>
+      <p><button class="btn block" id="editQtySave">Guardar peso</button></p>`);
+    const upd=()=>{ const g=Number($('#editGrams').value); $('#editTotal').textContent=g>0?'Total: '+money(Math.round(item.priceCents*g/1000)):''; };
+    $$('[data-egrams]').forEach(x=>x.onclick=()=>{ $('#editGrams').value=x.dataset.egrams; upd(); });
+    $('#editGrams').oninput=upd; upd();
+    $('#editQtySave').onclick=()=>{ const g=Number($('#editGrams').value); if(!(g>0)) return toast('Cantidad no válida'); item.quantity=roundQty(g/1000); closeModal(); renderSale(); };
   });
   const cc = $('#creditCustomer');
   if (cc) cc.oninput = () => {
@@ -508,14 +533,24 @@ function roundQty(n){ return Math.round(n*1000)/1000; }
 function addToCart(p){
   if (!p) return;
   if (p.bulk) {
-    openModal('Cantidad en kilos', `
+    openModal('Cantidad a granel', `
       <p><strong>${esc(p.name)}</strong> · ${money(p.salePriceCents)} / kg</p>
-      <label>Kilos</label><input id="bulkQty" type="number" min="0.001" step="0.001" value="0.500">
+      <div class="quick-grid">
+        <button class="quick" data-grams="100">100 g</button>
+        <button class="quick" data-grams="250">250 g</button>
+        <button class="quick" data-grams="500">500 g</button>
+        <button class="quick" data-grams="1000">1 kg</button>
+      </div>
+      <label>Gramos</label><input id="bulkGrams" type="number" min="1" step="1" value="100">
+      <p class="muted" id="bulkTotal"></p>
       <p><button class="btn block" id="bulkAdd">Agregar</button></p>`);
+    const updBulk = () => { const g=Number($('#bulkGrams').value); $('#bulkTotal').textContent = g>0 ? 'Total: ' + money(Math.round(p.salePriceCents*g/1000)) : ''; };
+    $$('[data-grams]').forEach(b=>b.onclick=()=>{ $('#bulkGrams').value=b.dataset.grams; updBulk(); });
+    $('#bulkGrams').oninput = updBulk; updBulk();
     $('#bulkAdd').onclick = () => {
-      const qty = Number($('#bulkQty').value);
-      if (!(qty > 0)) return toast('Cantidad no válida');
-      pushCart(p, qty); closeModal(); renderSale();
+      const grams = Number($('#bulkGrams').value);
+      if (!(grams > 0)) return toast('Cantidad no válida');
+      pushCart(p, roundQty(grams/1000)); closeModal(); renderSale();
     };
   } else { pushCart(p, 1); renderSale(); }
 }
@@ -588,7 +623,7 @@ function renderProducts(){
         <div>
           <strong>${esc(p.name)}</strong> ${expiryBadge(p)}
           ${p.stock <= data.config.lowStockThreshold ? '<span class="badge amber">Existencias bajas</span>' : ''}
-          <div class="muted">${esc(p.code)} · ${p.stock} ${esc(p.unit)} · Venta ${money(p.salePriceCents)}</div>
+          <div class="muted">${String(p.code).startsWith('SIN-') ? 'Sin código' : esc(p.code)} · ${p.stock} ${esc(p.unit)} · Venta ${money(p.salePriceCents)}</div>
           <div>Precio actual de compra: <strong>${p.purchasePriceCents == null ? 'Pendiente' : money(p.purchasePriceCents)}</strong></div>
         </div>
         <div class="row" style="flex:0 0 auto">
@@ -670,6 +705,8 @@ function renderEntry(){
         <button class="btn block" id="scanEntry">Escanear código de barras</button>
         <label>Código</label>
         <div class="row"><input id="entryCode" autocomplete="off"><button class="btn secondary" id="entryContinue">Continuar</button></div>
+        <button class="btn secondary block" id="noCodeEntry">Producto sin código / a granel</button>
+        ${noCodeProducts().length ? `<h3>Sin código ya registrados</h3><div class="list">${noCodeProducts().map(p=>`<button class="item" data-nocode="${esc(p.code)}"><span><strong>${esc(p.name)}</strong><span class="muted"> · ${p.stock} ${esc(p.unit)}</span></span><span>Entrada</span></button>`).join('')}</div>` : ''}
       </section>`;
     $('#scanEntry').onclick = () => scanBarcode(code => { entryDraft = draftFromCode(code); renderEntry(); });
     $('#entryContinue').onclick = () => {
@@ -677,6 +714,8 @@ function renderEntry(){
       if (!code) return toast('Falta el código');
       entryDraft = draftFromCode(code); renderEntry();
     };
+    $('#noCodeEntry').onclick = () => { entryDraft = draftNoCode(); renderEntry(); };
+    document.querySelectorAll('[data-nocode]').forEach(b=>b.onclick=()=>{ entryDraft = draftFromCode(b.dataset.nocode); renderEntry(); });
     return;
   }
   const p = entryDraft;
@@ -684,10 +723,10 @@ function renderEntry(){
   $('#main').innerHTML = `
     <h1>Entrada</h1>
     <section class="card">
-      <div class="muted">${esc(p.code)}${existing ? ' · Existencias: ' + existing.stock + ' ' + esc(existing.unit) : ' · Producto nuevo'}</div>
+      <div class="muted">${String(p.code).startsWith('SIN-') ? 'Sin código de barras' : esc(p.code)}${existing ? ' · Existencias: ' + existing.stock + ' ' + esc(existing.unit) : ' · Producto nuevo'}</div>
       <label>Nombre</label><input id="enName" value="${esc(p.name)}">
       <div class="grid two">
-        <div><label>Unidades</label><input id="enUnits" type="number" min="0.001" step="0.001" value="${p.units || ''}"></div>
+        <div><label>${p.bulk ? 'Kilos de la entrada' : 'Unidades'}</label><input id="enUnits" type="number" min="0.001" step="0.001" value="${p.units || ''}"></div>
         <div><label>Proveedor</label><input id="enSupplier" value="${esc(p.supplier || '')}"></div>
         <div><label>Precio de venta</label><input id="enSale" type="number" min="0" step="0.01" value="${p.salePriceCents==null?'':pesos(p.salePriceCents)}"></div>
         <div><label>Precio de compra</label><input id="enPurchase" type="number" min="0" step="0.01" value="${p.purchasePriceCents==null?'':pesos(p.purchasePriceCents)}"></div>
@@ -714,7 +753,10 @@ function renderEntry(){
       refrigerated:$('#enRefrigerated').checked, expiry:$('#enExpiry').value
     };
     if (!payload.name || !(payload.units > 0)) return toast('Falta nombre o unidades');
-    if (!existing && payload.salePriceCents == null) return toast('Falta el precio de venta');
+    const sameName = String(payload.code).startsWith('SIN-') ? (data.products||[]).find(x=>String(x.code).startsWith('SIN-') && norm(x.name)===norm(payload.name)) : null;
+    const effectiveExisting = existing || sameName;
+    if (sameName) payload.code = sameName.code;
+    if (!effectiveExisting && payload.salePriceCents == null) return toast('Falta el precio de venta');
     if (payload.refrigerated && !payload.expiry) return toast('Falta la caducidad');
     queueOperation('entry', payload, () => {
       let product = productByCode(payload.code);
@@ -732,9 +774,9 @@ function renderEntry(){
       product.quick = payload.quick; product.refrigerated = payload.refrigerated;
       if (payload.expiry) product.expiry = payload.expiry;
     });
-    const priceChanged = !!existing && (
-      (payload.purchasePriceCents != null && payload.purchasePriceCents !== existing.purchasePriceCents) ||
-      (payload.salePriceCents != null && payload.salePriceCents !== existing.salePriceCents));
+    const priceChanged = !!effectiveExisting && (
+      (payload.purchasePriceCents != null && payload.purchasePriceCents !== effectiveExisting.purchasePriceCents) ||
+      (payload.salePriceCents != null && payload.salePriceCents !== effectiveExisting.salePriceCents));
     entryDraft = null;
     if (navigator.onLine) await syncQueue();
     toast(priceChanged && !isAdmin() ? 'Entrada guardada · aviso de precio enviado a Alejandra'
@@ -748,6 +790,12 @@ function draftFromCode(code){
     code, name:'', units:'', supplier:'', salePriceCents:null, purchasePriceCents:null,
     bulk:false, quick:false, refrigerated:false, expiry:''
   };
+}
+function noCodeProducts(){ return (data?.products || []).filter(p => String(p.code || '').startsWith('SIN-')); }
+function draftNoCode(){
+  const code = 'SIN-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2,6).toUpperCase();
+  return {code, name:'', units:'', supplier:'', salePriceCents:null, purchasePriceCents:null,
+    bulk:true, quick:true, refrigerated:false, expiry:''};
 }
 
 function renderCredit(){
